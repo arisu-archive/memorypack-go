@@ -206,9 +206,9 @@ formatters:
         - blank
         - dot
         - alias
-        - prefix(github.com/arisu-archive/memorypack-go)
+        - prefix(github.com/arisu-archive/memorypack-go/v2)
     gofumpt:
-      module-path: github.com/arisu-archive/memorypack-go
+      module-path: github.com/arisu-archive/memorypack-go/v2
       extra-rules: true
   exclusions:
     generated: lax

@@ -1,6 +1,6 @@
 # MemoryPack-Go
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/arisu-archive/memorypack-go.svg)](https://pkg.go.dev/github.com/arisu-archive/memorypack-go)
+[![Go Reference](https://pkg.go.dev/badge/github.com/arisu-archive/memorypack-go/v2.svg)](https://pkg.go.dev/github.com/arisu-archive/memorypack-go/v2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A Go implementation of the [MemoryPack binary format](https://github.com/Cysharp/MemoryPack#binary-wire-format-specification), with C# compatibility fixtures. Both applications must share the same schema.
@@ -10,7 +10,8 @@ A Go implementation of the [MemoryPack binary format](https://github.com/Cysharp
 ## Features
 
 - Signed and unsigned integers, floating-point values, booleans, strings, and byte slices.
-- Structs with explicit field order and ignored fields; slices, arrays, and maps.
+- Structs with explicit field order, ignored fields, and base-first anonymous embedded struct flattening; slices, arrays, and maps.
+- Opt-in `Unmanaged` structs with C# sequential alignment/padding, nullable `*T` support, and packed collections.
 - Interface unions with explicit tags, including nested values and wide tags.
 - Nullable scalars using `Nullable[T]` or scalar pointer fields.
 - UTF-8 and UTF-16 strings, including null strings through `*string`.
@@ -18,19 +19,19 @@ A Go implementation of the [MemoryPack binary format](https://github.com/Cysharp
 - Ordinary schema evolution and opt-in `VersionTolerant` objects.
 - Bounded decoding with errors for malformed headers, lengths, and excessive depth.
 
-See the [package documentation](https://pkg.go.dev/github.com/arisu-archive/memorypack-go) for type mappings, formatter contracts, reader limits, and buffer ownership.
+See the [package documentation](https://pkg.go.dev/github.com/arisu-archive/memorypack-go/v2) for type mappings, formatter contracts, reader limits, and buffer ownership.
 
 ## Installation
 
 Requires Go 1.22.5 or later.
 
 ```sh
-go get github.com/arisu-archive/memorypack-go
+go get github.com/arisu-archive/memorypack-go/v2
 ```
 
 ## Quick start
 
-Import `github.com/arisu-archive/memorypack-go` as `memorypack`. Define the interface and its concrete types:
+Import `github.com/arisu-archive/memorypack-go/v2` as `memorypack`. Define the interface and its concrete types:
 
 ```go
 type Event interface{ isEvent() }
@@ -65,7 +66,7 @@ if err := memorypack.Deserialize(data, &decoded); err != nil {
 
 ## Compatibility and migration
 
-Go `int` and `uint` use 64-bit wire values. Use `int32` for C# `int` and `uint32` for C# `uint`. Go structs use the MemoryPack object format; arbitrary C# unmanaged struct layouts are not inferred.
+Go `int` and `uint` use 64-bit wire values. Use `int32` for C# `int` and `uint32` for C# `uint`. Go structs use the MemoryPack object format by default, flattening untagged anonymous embedded structs in base-first declaration order to match C# class inheritance. Structs implementing `MemoryPackUnmanaged()` use C# sequential unmanaged layout with natural alignment and zero-byte padding (no object header), and `*T` pointers to unmanaged structs use C# `Nullable<T>` alignment padding.
 
 `Serialize(&value)` treats the outer pointer as an address. For a scalar pointer that represents a nullable value, pass its address too, or use `Nullable[T]` explicitly. `Serialize(interfaceValue)` encodes the concrete type; `Serialize(&interfaceValue)` uses the registered union.
 
