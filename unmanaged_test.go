@@ -85,6 +85,90 @@ type embeddedUnmanaged struct {
 
 func (embeddedUnmanaged) MemoryPackUnmanaged() {}
 
+type paddedUnmanagedBase struct {
+	ID      int32
+	Enabled bool
+}
+
+func (paddedUnmanagedBase) MemoryPackUnmanaged() {}
+
+type flatEmbeddedUnmanaged struct {
+	paddedUnmanagedBase
+	Code byte
+}
+
+func (flatEmbeddedUnmanaged) MemoryPackUnmanaged() {}
+
+type namedNestedUnmanaged struct {
+	Inner paddedUnmanagedBase
+	Code  byte
+}
+
+func (namedNestedUnmanaged) MemoryPackUnmanaged() {}
+
+type PaddedExportedUnmanaged struct {
+	ID      int32
+	Enabled bool
+}
+
+func (PaddedExportedUnmanaged) MemoryPackUnmanaged() {}
+
+type taggedEmbeddedUnmanaged struct {
+	PaddedExportedUnmanaged `memorypack:"0"`
+	Code                    byte `memorypack:"1"`
+}
+
+func (taggedEmbeddedUnmanaged) MemoryPackUnmanaged() {}
+
+type SpecialUnmanagedID uint32
+
+func (id SpecialUnmanagedID) MarshalMemoryPack(w *memorypack.Writer) error {
+	w.WriteUint32(uint32(id))
+	return nil
+}
+
+func (id *SpecialUnmanagedID) UnmarshalMemoryPack(r *memorypack.Reader) error {
+	v, err := r.ReadUint32()
+	if err != nil {
+		return err
+	}
+	*id = SpecialUnmanagedID(v)
+	return nil
+}
+
+type invalidUnmanagedPromotedCustom struct {
+	SpecialUnmanagedID
+	Count int32
+}
+
+func (invalidUnmanagedPromotedCustom) MemoryPackUnmanaged() {}
+
+type invalidUnmanagedPromotedEncodeOnly struct {
+	encodeOnly
+	Count int32
+}
+
+func (invalidUnmanagedPromotedEncodeOnly) MemoryPackUnmanaged() {}
+
+type invalidUnmanagedPromotedDecodeOnly struct {
+	decodeOnly
+	Count int32
+}
+
+func (invalidUnmanagedPromotedDecodeOnly) MemoryPackUnmanaged() {}
+
+type normalPromotedCustom struct {
+	SpecialUnmanagedID
+	Count int32
+}
+
+type invalidUnmanagedEmbeddedPointer struct {
+	*IDBase
+	Extra int32
+}
+
+func (invalidUnmanagedEmbeddedPointer) MemoryPackUnmanaged() {}
+
 type arrayUnmanaged struct {
 	Values [3]int32
 	Points [2]unmanagedVector2
@@ -178,9 +262,13 @@ func checkUnmanagedWire[T any](t *testing.T, name string, value T, want []byte) 
 	if !bytes.Equal(got, want) {
 		t.Fatalf("%s wire bytes:\ngot  %X (%d bytes)\nwant %X (%d bytes)", name, got, len(got), want, len(want))
 	}
+	reader := memorypack.NewReader(got)
 	var decoded T
-	if err = memorypack.Deserialize(got, &decoded); err != nil {
+	if err = reader.ReadValue(&decoded); err != nil {
 		t.Fatalf("%s deserialize: %v", name, err)
+	}
+	if reader.Remaining() != 0 {
+		t.Fatalf("%s left %d unread bytes", name, reader.Remaining())
 	}
 	if !reflect.DeepEqual(decoded, value) {
 		t.Fatalf("%s round-trip: got %#v, want %#v", name, decoded, value)
@@ -255,6 +343,75 @@ func TestUnmanagedAlignmentAndPadding(t *testing.T) {
 		Lead:  true,
 		Inner: padBoolInt32{Flag: true, Value: 42},
 	}, wantNested)
+
+	// Verify exact tail-padding consumption when followed by another field or sentinel byte.
+	type tailSentinelWrapper struct {
+		Padded   padBoolInt64Bool
+		Sentinel int32
+	}
+	wantWrapper := append([]byte{2}, wantBoolInt64Bool...)
+	wantWrapper = appendUint32LE(wantWrapper, 0x55667788)
+	checkUnmanagedWire(t, "tail-pad-wrapper", tailSentinelWrapper{
+		Padded:   padBoolInt64Bool{Start: true, Middle: 0x1122334455667788, End: true},
+		Sentinel: 0x55667788,
+	}, wantWrapper)
+
+	withSentinel := append(append([]byte(nil), wantBoolInt64Bool...), 0x5A)
+	reader := memorypack.NewReader(withSentinel)
+	var decodedWithSentinel padBoolInt64Bool
+	if err := reader.ReadValue(&decodedWithSentinel); err != nil {
+		t.Fatalf("decode padded with trailing sentinel: %v", err)
+	}
+	if reader.Remaining() != 1 {
+		t.Fatalf("padded unmanaged consumed wrong byte count: remaining %d, want 1", reader.Remaining())
+	}
+	if b, err := reader.ReadByte(); err != nil || b != 0x5A {
+		t.Fatalf("trailing sentinel after padded unmanaged: got %X, err %v", b, err)
+	}
+}
+
+func TestUnmanagedAnonymousFlatteningVsNamedNesting(t *testing.T) {
+	// Anonymous embedded Unmanaged struct flattens its fields (8 bytes: ID@0, Enabled@4, Code@5, 2B tail pad).
+	flat := flatEmbeddedUnmanaged{
+		paddedUnmanagedBase: paddedUnmanagedBase{ID: 42, Enabled: true},
+		Code:                7,
+	}
+	wantFlat := []byte{0x2a, 0x00, 0x00, 0x00, 0x01, 0x07, 0x00, 0x00}
+	checkUnmanagedWire(t, "flat-embedded-unmanaged", flat, wantFlat)
+
+	// Named nested Unmanaged struct retains its own 8-byte layout/alignment (12 bytes total).
+	named := namedNestedUnmanaged{
+		Inner: paddedUnmanagedBase{ID: 42, Enabled: true},
+		Code:  7,
+	}
+	wantNamed := []byte{0x2a, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00}
+	checkUnmanagedWire(t, "named-nested-unmanaged", named, wantNamed)
+
+	// Explicit numeric tag on an exported anonymous Unmanaged struct keeps nested 12-byte layout.
+	tagged := taggedEmbeddedUnmanaged{
+		PaddedExportedUnmanaged: PaddedExportedUnmanaged{ID: 42, Enabled: true},
+		Code:                    7,
+	}
+	checkUnmanagedWire(t, "tagged-embedded-unmanaged", tagged, wantNamed)
+
+	// Packed slices []Flat (4 + 2*8 = 20B) vs []Named (4 + 2*12 = 28B) with exact consumption.
+	flatSlice := []flatEmbeddedUnmanaged{
+		flat,
+		{paddedUnmanagedBase: paddedUnmanagedBase{ID: 99, Enabled: false}, Code: 3},
+	}
+	wantFlatSlice := appendUint32LE(nil, 2)
+	wantFlatSlice = append(wantFlatSlice, wantFlat...)
+	wantFlatSlice = append(wantFlatSlice, 0x63, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00)
+	checkUnmanagedWire(t, "slice-flat-embedded", flatSlice, wantFlatSlice)
+
+	namedSlice := []namedNestedUnmanaged{
+		named,
+		{Inner: paddedUnmanagedBase{ID: 99, Enabled: false}, Code: 3},
+	}
+	wantNamedSlice := appendUint32LE(nil, 2)
+	wantNamedSlice = append(wantNamedSlice, wantNamed...)
+	wantNamedSlice = append(wantNamedSlice, 0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00)
+	checkUnmanagedWire(t, "slice-named-nested", namedSlice, wantNamedSlice)
 }
 
 func TestUnmanagedArraysEmbeddedAndEmpty(t *testing.T) {
@@ -340,23 +497,67 @@ func TestUnmanagedNullable(t *testing.T) {
 	wantEntity = append(wantEntity, wantVecNonNil...)
 	checkUnmanagedWire(t, "object-with-unmanaged", entity{ID: 7, Pos: vec, Opt: &vec}, wantEntity)
 
-	// Truncation and invalid presence flag must fail without mutating destination.
-	existing := &unmanagedVector2{X: 9, Y: 8}
-	for length := range wantVecNonNil {
-		if err := memorypack.Deserialize(wantVecNonNil[:length], &existing); err == nil {
-			t.Errorf("accepted nullable unmanaged truncated at %d", length)
+	// Wrapper with following sentinel field proves exact byte consumption for both present and nil nullable unmanaged.
+	type nullableSentinelWrapper struct {
+		Opt      *padBoolInt64Bool
+		Sentinel int32
+	}
+	wantPresentWrapper := append([]byte{2}, wantPaddedNonNil...)
+	wantPresentWrapper = appendUint32LE(wantPresentWrapper, 0x13572468)
+	checkUnmanagedWire(t, "nullable-padded-present-sentinel", nullableSentinelWrapper{
+		Opt:      &padded,
+		Sentinel: 0x13572468,
+	}, wantPresentWrapper)
+
+	wantNilWrapper := append([]byte{2}, make([]byte, 32)...)
+	wantNilWrapper = appendUint32LE(wantNilWrapper, 0x24681357)
+	checkUnmanagedWire(t, "nullable-padded-nil-sentinel", nullableSentinelWrapper{
+		Opt:      nil,
+		Sentinel: 0x24681357,
+	}, wantNilWrapper)
+
+	// Verify truncation of BOTH present and null encodings, plus invalid flags, never mutate pointer identity or value.
+	t.Run("vec2-errors", func(t *testing.T) {
+		checkNullableErrorPreservation(t, &unmanagedVector2{X: 9, Y: 8}, wantVecNonNil, wantVecNil)
+	})
+	t.Run("padded-errors", func(t *testing.T) {
+		checkNullableErrorPreservation(t, &padBoolInt64Bool{Start: false, Middle: 777, End: true}, wantPaddedNonNil, make([]byte, 32))
+	})
+}
+
+func checkNullableErrorPreservation[T comparable](t *testing.T, initial *T, presentWire, nullWire []byte) {
+	t.Helper()
+	initialVal := *initial
+	dst := initial
+	for length := range presentWire {
+		if err := memorypack.Deserialize(presentWire[:length], &dst); err == nil {
+			t.Errorf("accepted truncated present nullable at %d", length)
 		}
-		if existing == nil || *existing != (unmanagedVector2{X: 9, Y: 8}) {
-			t.Fatalf("failed nullable decode mutated destination at %d: %+v", length, existing)
+		if dst != initial || *dst != initialVal {
+			t.Fatalf("truncated present decode at %d mutated destination pointer or value", length)
 		}
 	}
-	badFlag := append([]byte(nil), wantVecNonNil...)
-	badFlag[0] = 2
-	if err := memorypack.Deserialize(badFlag, &existing); err == nil {
-		t.Fatal("accepted invalid nullable unmanaged flag")
+	for length := range nullWire {
+		if err := memorypack.Deserialize(nullWire[:length], &dst); err == nil {
+			t.Errorf("accepted truncated null nullable at %d", length)
+		}
+		if dst != initial || *dst != initialVal {
+			t.Fatalf("truncated null decode at %d mutated destination pointer or value", length)
+		}
 	}
-	if err := memorypack.Deserialize(wantVecNil, &existing); err != nil || existing != nil {
-		t.Fatalf("null unmanaged did not clear destination: %+v, err %v", existing, err)
+	for _, flag := range []byte{2, 0xff} {
+		badFlag := append([]byte(nil), presentWire...)
+		badFlag[0] = flag
+		if err := memorypack.Deserialize(badFlag, &dst); err == nil {
+			t.Errorf("accepted invalid nullable flag %d", flag)
+		}
+		if dst != initial || *dst != initialVal {
+			t.Fatalf("invalid nullable flag %d mutated destination pointer or value", flag)
+		}
+	}
+	reader := memorypack.NewReader(nullWire)
+	if err := reader.ReadValue(&dst); err != nil || dst != nil || reader.Remaining() != 0 {
+		t.Fatalf("valid null decode failed: dst=%v, remaining=%d, err=%v", dst, reader.Remaining(), err)
 	}
 }
 
@@ -409,12 +610,18 @@ func TestUnmanagedRejectsInvalidSchemas(t *testing.T) {
 		{"map", invalidUnmanagedMap{Mapping: map[int32]int32{1: 2}}},
 		{"interface", invalidUnmanagedInterface{Any: 1}},
 		{"pointer", invalidUnmanagedPointer{}},
+		{"embedded-pointer", invalidUnmanagedEmbeddedPointer{}},
 		{"non-unmanaged-struct", invalidUnmanagedStruct{}},
 		{"non-unmanaged-embedded", invalidUnmanagedEmbeddedStruct{}},
 		{"version-tolerant", invalidUnmanagedVersionTolerant{}},
 		{"reordered-tags", invalidUnmanagedReordered{}},
 		{"zero-length-array", invalidUnmanagedZeroArray{}},
 		{"custom-formatter-field", invalidUnmanagedCustomField{}},
+		{"promoted-custom-formatter", invalidUnmanagedPromotedCustom{SpecialUnmanagedID: 11, Count: 22}},
+		{"promoted-custom-formatter-ptr", &invalidUnmanagedPromotedCustom{SpecialUnmanagedID: 11, Count: 22}},
+		{"promoted-custom-formatter-nil-ptr", (*invalidUnmanagedPromotedCustom)(nil)},
+		{"promoted-encode-only", invalidUnmanagedPromotedEncodeOnly{encodeOnly: 11, Count: 22}},
+		{"promoted-decode-only", invalidUnmanagedPromotedDecodeOnly{decodeOnly: 11, Count: 22}},
 		{"nil-pointer-to-invalid", (*invalidUnmanagedString)(nil)},
 	}
 	for _, tc := range invalid {
@@ -422,10 +629,30 @@ func TestUnmanagedRejectsInvalidSchemas(t *testing.T) {
 			if _, err := memorypack.Serialize(tc.value); err == nil {
 				t.Errorf("Serialize accepted invalid unmanaged struct %s", tc.name)
 			}
+			ptr := reflect.New(reflect.TypeOf(tc.value))
+			ptr.Elem().Set(reflect.ValueOf(tc.value))
+			if _, err := memorypack.Serialize(ptr.Interface()); err == nil {
+				t.Errorf("Serialize(&value) accepted invalid unmanaged struct %s", tc.name)
+			}
 			dst := reflect.New(reflect.TypeOf(tc.value)).Interface()
 			if err := memorypack.Deserialize(make([]byte, 64), dst); err == nil {
 				t.Errorf("Deserialize accepted invalid unmanaged struct %s", tc.name)
 			}
 		})
+	}
+
+	// Valid control: non-Unmanaged struct with promoted custom formatter keeps working.
+	normal := normalPromotedCustom{SpecialUnmanagedID: 11, Count: 22}
+	wantNormal := []byte{0x0b, 0x00, 0x00, 0x00}
+	gotNormal, err := memorypack.Serialize(&normal)
+	if err != nil || !bytes.Equal(gotNormal, wantNormal) {
+		t.Fatalf("normal promoted custom serialize: got %X, want %X, err %v", gotNormal, wantNormal, err)
+	}
+	var decodedNormal normalPromotedCustom
+	if err = memorypack.Deserialize(wantNormal, &decodedNormal); err != nil {
+		t.Fatalf("normal promoted custom deserialize: %v", err)
+	}
+	if decodedNormal.SpecialUnmanagedID != 11 {
+		t.Fatalf("normal promoted custom value: got %+v", decodedNormal)
 	}
 }

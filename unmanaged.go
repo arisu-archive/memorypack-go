@@ -30,6 +30,17 @@ func implementsCustomFormatter(t reflect.Type) bool {
 	return ptr.Implements(reflect.TypeFor[Marshaler]()) || ptr.Implements(reflect.TypeFor[Unmarshaler]())
 }
 
+func checkUnmanagedCustomFormatter(t reflect.Type) error {
+	base := t
+	if base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	if isUnmanagedStruct(base) && implementsCustomFormatter(base) {
+		return fmt.Errorf("unmanaged struct %s cannot implement Marshaler or Unmarshaler", base)
+	}
+	return nil
+}
+
 func hasExportedStructFields(t reflect.Type) bool {
 	for i := range t.NumField() {
 		field := t.Field(i)

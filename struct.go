@@ -42,6 +42,7 @@ type fieldCollector struct {
 	rootType        reflect.Type
 	versionTolerant bool
 	unmanaged       bool
+	nextSlot        int
 	fields          []fieldInfo
 	err             error
 }
@@ -129,6 +130,10 @@ func createFormatterData(t reflect.Type) formatterData {
 		fd.err = fmt.Errorf("%s cannot implement both Unmanaged and VersionTolerant", t)
 		return fd
 	}
+	if fd.unmanaged && implementsCustomFormatter(t) {
+		fd.err = fmt.Errorf("unmanaged struct %s cannot implement Marshaler or Unmarshaler", t)
+		return fd
+	}
 	collector := fieldCollector{
 		rootType:        t,
 		versionTolerant: fd.versionTolerant,
@@ -167,60 +172,84 @@ func createFormatterData(t reflect.Type) formatterData {
 }
 
 func (c *fieldCollector) collect(t reflect.Type, indexPrefix []int, namePrefix string) {
+	// Pass 1: recursively flatten anonymous base structs in base-first order.
 	for i := range t.NumField() {
 		if c.err != nil {
 			return
 		}
 		field := t.Field(i)
-		c.visitField(field, appendIndex(indexPrefix, i), joinFieldName(namePrefix, field.Name))
+		if !c.shouldFlatten(field) {
+			continue
+		}
+		c.collect(field.Type, appendIndex(indexPrefix, i), joinFieldName(namePrefix, field.Name))
+	}
+	// Pass 2: visit non-flattened fields in declaration order.
+	for i := range t.NumField() {
+		if c.err != nil {
+			return
+		}
+		field := t.Field(i)
+		if c.shouldFlatten(field) {
+			continue
+		}
+		c.visitOwnField(field, appendIndex(indexPrefix, i), joinFieldName(namePrefix, field.Name))
 	}
 }
 
-func (c *fieldCollector) visitField(field reflect.StructField, index []int, fullName string) {
+func (c *fieldCollector) shouldFlatten(field reflect.StructField) bool {
+	if !field.Anonymous || field.Tag.Get("memorypack") != "" {
+		return false
+	}
+	if field.Type.Kind() != reflect.Struct {
+		return false
+	}
+	if implementsCustomFormatter(field.Type) {
+		return false
+	}
+	if c.unmanaged {
+		return isUnmanagedStruct(field.Type)
+	}
+	return !isUnmanagedStruct(field.Type)
+}
+
+func (c *fieldCollector) visitOwnField(field reflect.StructField, index []int, fullName string) {
+	slot := c.nextSlot
+	c.nextSlot++
 	tag := field.Tag.Get("memorypack")
 	if tag == "-" {
 		return
 	}
-	if field.Anonymous && tag == "" {
-		if c.visitAnonymous(field, index, fullName) {
+	if c.unmanaged && field.Anonymous {
+		if c.checkUnmanagedAnonymous(field, fullName) {
 			return
 		}
 	}
 	if field.PkgPath != "" {
 		return
 	}
-	c.appendLeafField(field, index, fullName, tag)
+	c.appendLeafField(field, index, fullName, slot)
 }
 
-func (c *fieldCollector) visitAnonymous(field reflect.StructField, index []int, fullName string) bool {
+func (c *fieldCollector) checkUnmanagedAnonymous(field reflect.StructField, fullName string) bool {
 	if field.Type.Kind() == reflect.Pointer && field.Type.Elem().Kind() == reflect.Struct {
-		c.err = fmt.Errorf("pointer-embedded anonymous struct %s.%s is not supported", c.rootType, fullName)
+		if field.PkgPath == "" || hasExportedStructFields(field.Type.Elem()) {
+			c.err = fmt.Errorf("unmanaged struct %s.%s: pointer type %s is not supported", c.rootType, fullName, field.Type)
+		}
 		return true
 	}
-	if field.Type.Kind() != reflect.Struct {
-		return false
-	}
-	if c.unmanaged {
-		if isUnmanagedStruct(field.Type) {
-			c.appendLeafField(field, index, fullName, "")
-			return true
+	if field.Type.Kind() == reflect.Struct && !isUnmanagedStruct(field.Type) {
+		if field.PkgPath == "" || hasExportedStructFields(field.Type) {
+			c.err = fmt.Errorf("unmanaged struct %s.%s: struct type %s does not implement Unmanaged", c.rootType, fullName, field.Type)
 		}
-		if field.PkgPath != "" && !hasExportedStructFields(field.Type) {
-			return true
-		}
-		c.err = fmt.Errorf("unmanaged struct %s.%s: struct type %s does not implement Unmanaged", c.rootType, fullName, field.Type)
 		return true
 	}
-	if implementsCustomFormatter(field.Type) || isUnmanagedStruct(field.Type) {
-		return false
-	}
-	c.collect(field.Type, index, fullName)
-	return true
+	return false
 }
 
-func (c *fieldCollector) appendLeafField(field reflect.StructField, index []int, fullName, tag string) {
+func (c *fieldCollector) appendLeafField(field reflect.StructField, index []int, fullName string, slot int) {
+	tag := field.Tag.Get("memorypack")
 	physicalOrder := len(c.fields)
-	order := physicalOrder
+	order := slot
 	if tag != "" {
 		parsed, err := strconv.Atoi(tag)
 		if err != nil || parsed < 0 {
@@ -266,6 +295,9 @@ func writeValue(w *Writer, v reflect.Value) error {
 	}
 	if v.Kind() == reflect.Interface {
 		return writeUnion(w, v)
+	}
+	if err := checkUnmanagedCustomFormatter(v.Type()); err != nil {
+		return err
 	}
 	if marshaler, ok := marshalerFor(v); ok {
 		if v.Kind() == reflect.Pointer && v.IsNil() {
@@ -367,6 +399,9 @@ func readValue(r *Reader, v reflect.Value) error {
 	defer func() { r.depth-- }()
 	if v.Kind() == reflect.Interface {
 		return readUnion(r, v)
+	}
+	if err := checkUnmanagedCustomFormatter(v.Type()); err != nil {
+		return err
 	}
 	if unmarshaler, ok := unmarshalerFor(v); ok {
 		if err := unmarshaler.UnmarshalMemoryPack(r); err != nil {

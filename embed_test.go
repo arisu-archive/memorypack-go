@@ -54,14 +54,69 @@ type embedExplicitTagBase struct {
 }
 
 type embedPointerBase struct {
-	*Base
-	Code int32
+	*IDBase
+	Extra int32
+}
+
+type embedHiddenState struct {
+	Secret int32
+}
+
+type embedPrivatePointerBase struct {
+	*embedHiddenState
+	Extra int32
 }
 
 type embedIgnoredPointerBase struct {
 	*Base `memorypack:"-"`
 	Code  int32
 }
+
+type IDBase struct {
+	ID int32
+}
+
+type embedLate struct {
+	Extra int32
+	IDBase
+}
+
+type embedLateMid struct {
+	Mid int32
+	IDBase
+}
+
+type embedLateTop struct {
+	Top int32
+	embedLateMid
+}
+
+type embedLateUnion interface{ isEmbedLateUnion() }
+
+func (*embedLate) isEmbedLateUnion() {}
+
+type embedMixedImplicitOrder struct {
+	First  int32  `memorypack:"2"`
+	Skip   string `memorypack:"-"`
+	cached int
+	Last   int32
+}
+
+type embedMixedDuplicateImplicit struct {
+	First  int32  `memorypack:"3"`
+	Skip   string `memorypack:"-"`
+	cached int
+	Last   int32
+}
+
+type embedMixedVT struct {
+	First  int32  `memorypack:"2"`
+	Skip   string `memorypack:"-"`
+	cached int
+	Last   int32
+}
+
+func (embedMixedVT) MemoryPackVersionTolerant() {}
 
 type embedDuplicateTagBase struct {
 	First int32 `memorypack:"0"`
@@ -247,25 +302,52 @@ func TestEmbedTagsAndVersionTolerant(t *testing.T) {
 	}
 }
 
-func TestEmbedRejectsPointerEmbeddedAndDuplicateOrder(t *testing.T) {
-	nilPtr := embedPointerBase{Base: nil, Code: 1}
-	if _, err := memorypack.Serialize(&nilPtr); err == nil {
-		t.Fatal("Serialize accepted nil pointer embedded struct")
+func TestEmbedPointerFieldsAndDuplicateOrder(t *testing.T) {
+	// Exported anonymous *Struct serializes as a normal nullable pointer field (baseline behavior).
+	present := embedPointerBase{IDBase: &IDBase{ID: 11}, Extra: 22}
+	wantPresent := []byte{0x02, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00}
+	gotPresent, err := memorypack.Serialize(&present)
+	if err != nil || !bytes.Equal(gotPresent, wantPresent) {
+		t.Fatalf("present anonymous pointer: got %X, want %X, err %v", gotPresent, wantPresent, err)
 	}
-	var decodedNil embedPointerBase
-	if err := memorypack.Deserialize([]byte{1, 1, 0, 0, 0}, &decodedNil); err == nil {
-		t.Fatal("Deserialize accepted pointer embedded struct")
+	var decodedPresent embedPointerBase
+	if err = memorypack.Deserialize(wantPresent, &decodedPresent); err != nil {
+		t.Fatalf("deserialize present anonymous pointer: %v", err)
 	}
-
-	nonNilPtr := embedPointerBase{
-		Base: &Base{Weight: 1.0},
-		Code: 2,
-	}
-	if _, err := memorypack.Serialize(&nonNilPtr); err == nil {
-		t.Fatal("Serialize accepted non-nil pointer embedded struct")
+	if !reflect.DeepEqual(decodedPresent, present) {
+		t.Fatalf("present anonymous pointer mismatch: got %+v, want %+v", decodedPresent, present)
 	}
 
-	// Ignored pointer embedded struct is allowed.
+	nilPtr := embedPointerBase{IDBase: nil, Extra: 22}
+	wantNil := []byte{0x02, 0xff, 0x16, 0x00, 0x00, 0x00}
+	gotNil, err := memorypack.Serialize(&nilPtr)
+	if err != nil || !bytes.Equal(gotNil, wantNil) {
+		t.Fatalf("nil anonymous pointer: got %X, want %X, err %v", gotNil, wantNil, err)
+	}
+	decodedNil := embedPointerBase{IDBase: &IDBase{ID: 99}}
+	if err = memorypack.Deserialize(wantNil, &decodedNil); err != nil {
+		t.Fatalf("deserialize nil anonymous pointer: %v", err)
+	}
+	if decodedNil.IDBase != nil || decodedNil.Extra != 22 {
+		t.Fatalf("nil anonymous pointer mismatch: got %+v", decodedNil)
+	}
+
+	// Unexported anonymous *struct is skipped (baseline behavior).
+	privatePtr := embedPrivatePointerBase{embedHiddenState: &embedHiddenState{Secret: 99}, Extra: 22}
+	wantPrivate := []byte{0x01, 0x16, 0x00, 0x00, 0x00}
+	gotPrivate, err := memorypack.Serialize(&privatePtr)
+	if err != nil || !bytes.Equal(gotPrivate, wantPrivate) {
+		t.Fatalf("private anonymous pointer: got %X, want %X, err %v", gotPrivate, wantPrivate, err)
+	}
+	var decodedPrivate embedPrivatePointerBase
+	if err = memorypack.Deserialize(wantPrivate, &decodedPrivate); err != nil {
+		t.Fatalf("deserialize private anonymous pointer: %v", err)
+	}
+	if decodedPrivate.embedHiddenState != nil || decodedPrivate.Extra != 22 {
+		t.Fatalf("private anonymous pointer mismatch: got %+v", decodedPrivate)
+	}
+
+	// Ignored pointer embedded struct is skipped.
 	ignoredPtr := embedIgnoredPointerBase{Base: nil, Code: 9}
 	data, err := memorypack.Serialize(&ignoredPtr)
 	if err != nil {
@@ -282,5 +364,97 @@ func TestEmbedRejectsPointerEmbeddedAndDuplicateOrder(t *testing.T) {
 	// Duplicate order across embedded base and derived struct must be rejected.
 	if _, err = memorypack.Serialize(&embedDuplicateTagDerived{}); err == nil {
 		t.Fatal("Serialize accepted duplicate memorypack order across embedded struct")
+	}
+}
+
+func TestEmbedLateBaseFirstOrder(t *testing.T) {
+	// Base declared after derived fields must still serialize base-first.
+	late := embedLate{Extra: 22, IDBase: IDBase{ID: 11}}
+	wantLate := []byte{0x02, 0x0b, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00}
+	gotLate, err := memorypack.Serialize(&late)
+	if err != nil || !bytes.Equal(gotLate, wantLate) {
+		t.Fatalf("late base struct bytes: got %X, want %X, err %v", gotLate, wantLate, err)
+	}
+	var decodedLate embedLate
+	if err = memorypack.Deserialize(wantLate, &decodedLate); err != nil {
+		t.Fatalf("deserialize late base struct: %v", err)
+	}
+	if decodedLate != late {
+		t.Fatalf("late base round-trip mismatch: got %+v, want %+v", decodedLate, late)
+	}
+
+	// Multi-level late base embedding must flatten base-first at every level.
+	top := embedLateTop{
+		Top: 33,
+		embedLateMid: embedLateMid{
+			Mid:    22,
+			IDBase: IDBase{ID: 11},
+		},
+	}
+	wantTop := []byte{
+		0x03,
+		0x0b, 0x00, 0x00, 0x00,
+		0x16, 0x00, 0x00, 0x00,
+		0x21, 0x00, 0x00, 0x00,
+	}
+	gotTop, err := memorypack.Serialize(&top)
+	if err != nil || !bytes.Equal(gotTop, wantTop) {
+		t.Fatalf("multi-level late base bytes: got %X, want %X, err %v", gotTop, wantTop, err)
+	}
+	var decodedTop embedLateTop
+	if err = memorypack.Deserialize(wantTop, &decodedTop); err != nil {
+		t.Fatalf("deserialize multi-level late base: %v", err)
+	}
+	if decodedTop != top {
+		t.Fatalf("multi-level late base mismatch: got %+v, want %+v", decodedTop, top)
+	}
+
+	// Late base inside a registered union (tag 7) must also encode base-first.
+	err = memorypack.RegisterUnion[embedLateUnion](
+		memorypack.UnionMember{Tag: 7, Value: (*embedLate)(nil)},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unionVal embedLateUnion = &embedLate{Extra: 22, IDBase: IDBase{ID: 11}}
+	wantUnion := []byte{0x07, 0x02, 0x0b, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00}
+	gotUnion, err := memorypack.Serialize(&unionVal)
+	if err != nil || !bytes.Equal(gotUnion, wantUnion) {
+		t.Fatalf("late base union bytes: got %X, want %X, err %v", gotUnion, wantUnion, err)
+	}
+	var decodedUnion embedLateUnion
+	if err = memorypack.Deserialize(wantUnion, &decodedUnion); err != nil {
+		t.Fatalf("deserialize late base union: %v", err)
+	}
+	gotMember, ok := decodedUnion.(*embedLate)
+	if !ok || *gotMember != late {
+		t.Fatalf("late base union decode: got %#v, want %#v", decodedUnion, &late)
+	}
+}
+
+func TestEmbedPreservesMixedImplicitFieldOrdering(t *testing.T) {
+	// Baseline declaration-slot implicit ordering: First=order 2, Skip=slot 1, cached=slot 2, Last=slot 3.
+	mixed := embedMixedImplicitOrder{First: 11, Skip: "ignored", cached: 99, Last: 22}
+	want := []byte{0x02, 0x0b, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00}
+	got, err := memorypack.Serialize(&mixed)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("mixed implicit ordering bytes: got %X, want %X, err %v", got, want, err)
+	}
+	var decoded embedMixedImplicitOrder
+	if err = memorypack.Deserialize(want, &decoded); err != nil {
+		t.Fatalf("mixed implicit ordering decode: %v", err)
+	}
+	if decoded != (embedMixedImplicitOrder{First: 11, Last: 22}) {
+		t.Fatalf("mixed implicit ordering mismatch: got %+v", decoded)
+	}
+
+	// Explicit order 3 collides with Last's implicit declaration slot 3.
+	if _, err = memorypack.Serialize(&embedMixedDuplicateImplicit{cached: 1}); err == nil {
+		t.Fatal("accepted explicit order colliding with implicit declaration slot")
+	}
+
+	// VersionTolerant still requires explicit order on untagged Last.
+	if _, err = memorypack.Serialize(&embedMixedVT{cached: 1}); err == nil {
+		t.Fatal("accepted VersionTolerant struct with untagged field")
 	}
 }
