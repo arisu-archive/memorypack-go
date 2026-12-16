@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.1.0](https://github.com/arisu-archive/memorypack-go/compare/v2.0.0...v2.1.0) (2026-12-16)
+
+
+### Features
+
+* fix /v2 module path, add Unmanaged structs, and flatten embedded structs ([779f90d](https://github.com/arisu-archive/memorypack-go/commit/779f90d8c7f80e297fb5f1256e9af8203e8093cc))
+* support unmanaged layouts and embedded structs in memorypack-go/v2 ([96e922f](https://github.com/arisu-archive/memorypack-go/commit/96e922fefa8d60c123dfe2a20420bac932dc9a6f))
+
+
+### Bug Fixes
+
+* address Round 1 review findings for ordering, embedding, and unmanaged validation ([49d3fb7](https://github.com/arisu-archive/memorypack-go/commit/49d3fb79fb812fb1354b6c925ca7f02fe4de5389))
+
 ## [2.0.0](https://github.com/arisu-archive/memorypack-go/compare/v1.0.0...v2.0.0) (2026-09-12)
 
 
