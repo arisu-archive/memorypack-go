@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/arisu-archive/memorypack-go"
+	"github.com/arisu-archive/memorypack-go/v2"
 )
 
 // TestBasicTypes tests serialization and deserialization of basic Go types.

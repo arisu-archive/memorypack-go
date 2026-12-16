@@ -33,7 +33,7 @@ func writeVersionTolerant(w *Writer, value reflect.Value, fd formatterData) erro
 	lengths := make([]int32, fd.memberCount)
 	for _, field := range fd.fields {
 		start := payload.pos
-		if err := writeValue(payload, value.Field(field.index)); err != nil {
+		if err := writeValue(payload, value.FieldByIndex(field.index)); err != nil {
 			return fmt.Errorf("%s.%s: %w", value.Type(), field.name, err)
 		}
 		length := payload.pos - start
@@ -86,7 +86,7 @@ func readVersionTolerant(r *Reader, value reflect.Value, fd formatterData, count
 		fieldReader := NewReader(data)
 		fieldReader.depth = r.depth
 		fieldReader.CollectionLimit = r.CollectionLimit
-		if err = readValue(fieldReader, value.Field(field.index)); err != nil {
+		if err = readValue(fieldReader, value.FieldByIndex(field.index)); err != nil {
 			return fmt.Errorf("%s.%s: %w", value.Type(), field.name, err)
 		}
 		if fieldReader.Remaining() != 0 {

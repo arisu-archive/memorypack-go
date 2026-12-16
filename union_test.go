@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/arisu-archive/memorypack-go"
+	"github.com/arisu-archive/memorypack-go/v2"
 )
 
 type (

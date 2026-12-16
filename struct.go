@@ -19,22 +19,42 @@ var formatterCache = struct {
 }{data: make(map[reflect.Type]formatterData)}
 
 type formatterData struct {
-	fields          []fieldInfo
-	versionTolerant bool
-	memberCount     int
-	err             error
+	fields           []fieldInfo
+	versionTolerant  bool
+	unmanaged        bool
+	memberCount      int
+	unmanagedSize    int
+	unmanagedAlign   int
+	unmanagedTailPad int
+	err              error
 }
 
 type fieldInfo struct {
-	index int
-	name  string
-	order int
+	index         []int
+	name          string
+	typ           reflect.Type
+	order         int
+	physicalOrder int
+	padBefore     int
+}
+
+type fieldCollector struct {
+	rootType        reflect.Type
+	versionTolerant bool
+	unmanaged       bool
+	nextSlot        int
+	fields          []fieldInfo
+	err             error
 }
 
 func serializeStruct(w *Writer, v reflect.Value) error {
 	fd := getFormatterData(v.Type())
 	if fd.err != nil {
 		return fd.err
+	}
+	if fd.unmanaged {
+		writeUnmanaged(w, v, fd)
+		return nil
 	}
 	if fd.versionTolerant {
 		return writeVersionTolerant(w, v, fd)
@@ -43,7 +63,7 @@ func serializeStruct(w *Writer, v reflect.Value) error {
 		return err
 	}
 	for _, field := range fd.fields {
-		if err := writeValue(w, v.Field(field.index)); err != nil {
+		if err := writeValue(w, v.FieldByIndex(field.index)); err != nil {
 			return fmt.Errorf("%s.%s: %w", v.Type(), field.name, err)
 		}
 	}
@@ -54,6 +74,9 @@ func deserializeStruct(r *Reader, v reflect.Value) error {
 	fd := getFormatterData(v.Type())
 	if fd.err != nil {
 		return fd.err
+	}
+	if fd.unmanaged {
+		return readUnmanaged(r, v, fd)
 	}
 	count, isNull, err := r.ReadObjectHeader()
 	if err != nil {
@@ -70,7 +93,7 @@ func deserializeStruct(r *Reader, v reflect.Value) error {
 		return fmt.Errorf("field count %d exceeds %s schema with %d fields", count, v.Type(), len(fd.fields))
 	}
 	for i, field := range fd.fields {
-		value := v.Field(field.index)
+		value := v.FieldByIndex(field.index)
 		if i >= count {
 			continue
 		}
@@ -101,33 +124,37 @@ func getFormatterData(t reflect.Type) formatterData {
 func createFormatterData(t reflect.Type) formatterData {
 	fd := formatterData{
 		versionTolerant: reflect.PointerTo(t).Implements(reflect.TypeFor[VersionTolerant]()),
+		unmanaged:       reflect.PointerTo(t).Implements(reflect.TypeFor[Unmanaged]()),
 	}
-	for i := range t.NumField() {
-		field := t.Field(i)
-		tag := field.Tag.Get("memorypack")
-		if field.PkgPath != "" || tag == "-" {
-			continue
-		}
-		order := i
-		if tag != "" {
-			parsed, err := strconv.Atoi(tag)
-			if err != nil || parsed < 0 {
-				fd.err = fmt.Errorf("invalid memorypack order %q on %s.%s", tag, t, field.Name)
-				return fd
-			}
-			order = parsed
-		} else if fd.versionTolerant {
-			fd.err = fmt.Errorf("version-tolerant field %s.%s requires an explicit memorypack order", t, field.Name)
-			return fd
-		}
-		fd.fields = append(fd.fields, fieldInfo{index: i, name: field.Name, order: order})
+	if fd.unmanaged && fd.versionTolerant {
+		fd.err = fmt.Errorf("%s cannot implement both Unmanaged and VersionTolerant", t)
+		return fd
 	}
+	if fd.unmanaged && implementsCustomFormatter(t) {
+		fd.err = fmt.Errorf("unmanaged struct %s cannot implement Marshaler or Unmarshaler", t)
+		return fd
+	}
+	collector := fieldCollector{
+		rootType:        t,
+		versionTolerant: fd.versionTolerant,
+		unmanaged:       fd.unmanaged,
+	}
+	collector.collect(t, nil, "")
+	if collector.err != nil {
+		fd.err = collector.err
+		return fd
+	}
+	fd.fields = collector.fields
 	slices.SortFunc(fd.fields, func(a, b fieldInfo) int { return cmp.Compare(a.order, b.order) })
 	for i, field := range fd.fields {
 		if i > 0 && fd.fields[i-1].order == field.order {
 			fd.err = fmt.Errorf("duplicate memorypack order %d on %s", field.order, t)
 			return fd
 		}
+	}
+	if fd.unmanaged {
+		finalizeUnmanagedLayout(t, &fd)
+		return fd
 	}
 	fd.memberCount = len(fd.fields)
 	if fd.versionTolerant && len(fd.fields) > 0 {
@@ -144,6 +171,119 @@ func createFormatterData(t reflect.Type) formatterData {
 	return fd
 }
 
+func (c *fieldCollector) collect(t reflect.Type, indexPrefix []int, namePrefix string) {
+	// Pass 1: recursively flatten anonymous base structs in base-first order.
+	for i := range t.NumField() {
+		if c.err != nil {
+			return
+		}
+		field := t.Field(i)
+		if !c.shouldFlatten(field) {
+			continue
+		}
+		c.collect(field.Type, appendIndex(indexPrefix, i), joinFieldName(namePrefix, field.Name))
+	}
+	// Pass 2: visit non-flattened fields in declaration order.
+	for i := range t.NumField() {
+		if c.err != nil {
+			return
+		}
+		field := t.Field(i)
+		if c.shouldFlatten(field) {
+			continue
+		}
+		c.visitOwnField(field, appendIndex(indexPrefix, i), joinFieldName(namePrefix, field.Name))
+	}
+}
+
+func (c *fieldCollector) shouldFlatten(field reflect.StructField) bool {
+	if !field.Anonymous || field.Tag.Get("memorypack") != "" {
+		return false
+	}
+	if field.Type.Kind() != reflect.Struct {
+		return false
+	}
+	if implementsCustomFormatter(field.Type) {
+		return false
+	}
+	if c.unmanaged {
+		return isUnmanagedStruct(field.Type)
+	}
+	return !isUnmanagedStruct(field.Type)
+}
+
+func (c *fieldCollector) visitOwnField(field reflect.StructField, index []int, fullName string) {
+	slot := c.nextSlot
+	c.nextSlot++
+	tag := field.Tag.Get("memorypack")
+	if tag == "-" {
+		return
+	}
+	if c.unmanaged && field.Anonymous {
+		if c.checkUnmanagedAnonymous(field, fullName) {
+			return
+		}
+	}
+	if field.PkgPath != "" {
+		return
+	}
+	c.appendLeafField(field, index, fullName, slot)
+}
+
+func (c *fieldCollector) checkUnmanagedAnonymous(field reflect.StructField, fullName string) bool {
+	if field.Type.Kind() == reflect.Pointer && field.Type.Elem().Kind() == reflect.Struct {
+		if field.PkgPath == "" || hasExportedStructFields(field.Type.Elem()) {
+			c.err = fmt.Errorf("unmanaged struct %s.%s: pointer type %s is not supported", c.rootType, fullName, field.Type)
+		}
+		return true
+	}
+	if field.Type.Kind() == reflect.Struct && !isUnmanagedStruct(field.Type) {
+		if field.PkgPath == "" || hasExportedStructFields(field.Type) {
+			c.err = fmt.Errorf("unmanaged struct %s.%s: struct type %s does not implement Unmanaged", c.rootType, fullName, field.Type)
+		}
+		return true
+	}
+	return false
+}
+
+func (c *fieldCollector) appendLeafField(field reflect.StructField, index []int, fullName string, slot int) {
+	tag := field.Tag.Get("memorypack")
+	physicalOrder := len(c.fields)
+	order := slot
+	if tag != "" {
+		parsed, err := strconv.Atoi(tag)
+		if err != nil || parsed < 0 {
+			c.err = fmt.Errorf("invalid memorypack order %q on %s.%s", tag, c.rootType, fullName)
+			return
+		}
+		order = parsed
+	} else if c.versionTolerant {
+		c.err = fmt.Errorf("version-tolerant field %s.%s requires an explicit memorypack order", c.rootType, fullName)
+		return
+	}
+	c.fields = append(c.fields, fieldInfo{
+		index:         index,
+		name:          fullName,
+		typ:           field.Type,
+		order:         order,
+		physicalOrder: physicalOrder,
+	})
+}
+
+func appendIndex(prefix []int, i int) []int {
+	index := make([]int, len(prefix)+1)
+	copy(index, prefix)
+	index[len(prefix)] = i
+	return index
+}
+
+func joinFieldName(prefix, name string) string {
+	if prefix == "" {
+		return name
+	}
+	return prefix + "." + name
+}
+
 func writeValue(w *Writer, v reflect.Value) error {
 	if err := w.CheckDepth(); err != nil {
 		return err
@@ -155,6 +295,9 @@ func writeValue(w *Writer, v reflect.Value) error {
 	}
 	if v.Kind() == reflect.Interface {
 		return writeUnion(w, v)
+	}
+	if err := checkUnmanagedCustomFormatter(v.Type()); err != nil {
+		return err
 	}
 	if marshaler, ok := marshalerFor(v); ok {
 		if v.Kind() == reflect.Pointer && v.IsNil() {
@@ -196,6 +339,9 @@ func writePointer(w *Writer, v reflect.Value) error {
 		}
 		writeNullable(w, value, !v.IsNil())
 		return nil
+	}
+	if isUnmanagedStruct(element) {
+		return writeNullableUnmanaged(w, v)
 	}
 	if v.IsNil() {
 		switch element.Kind() {
@@ -254,6 +400,9 @@ func readValue(r *Reader, v reflect.Value) error {
 	if v.Kind() == reflect.Interface {
 		return readUnion(r, v)
 	}
+	if err := checkUnmanagedCustomFormatter(v.Type()); err != nil {
+		return err
+	}
 	if unmarshaler, ok := unmarshalerFor(v); ok {
 		if err := unmarshaler.UnmarshalMemoryPack(r); err != nil {
 			return fmt.Errorf("custom deserialize %s: %w", v.Type(), err)
@@ -301,6 +450,9 @@ func readPointer(r *Reader, v reflect.Value) error {
 			v.SetZero()
 		}
 		return nil
+	}
+	if isUnmanagedStruct(element) {
+		return readNullableUnmanaged(r, v)
 	}
 	var width int
 	switch element.Kind() {
