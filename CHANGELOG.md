@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.0](https://github.com/arisu-archive/memorypack-go/compare/v2.1.0...v2.2.0) (2026-12-29)
+
+
+### Features
+
+* add .NET value types and optional Go codecs for MemoryPack v2 ([#7](https://github.com/arisu-archive/memorypack-go/issues/7)) ([805fdaa](https://github.com/arisu-archive/memorypack-go/commit/805fdaaf57e89254917956f4ab2b8217bd178e99))
+
 ## [2.1.0](https://github.com/arisu-archive/memorypack-go/compare/v2.0.0...v2.1.0) (2026-12-16)
 
 
