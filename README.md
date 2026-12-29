@@ -22,7 +22,7 @@ Both applications must share the same schema; MemoryPack does not embed type met
 - **Unions & custom formatters** — interface unions (`RegisterUnion[T]`) with small and wide tags, plus `MarshalMemoryPack` / `UnmarshalMemoryPack` at every nesting level.
 - **Optional code generation** — opt-in `cmd/memorypackgen` generates per-type codecs registered by exact type without adding methods to model structs; delete the generated file to fall back to reflection.
 - **Bounded decoding** — rejects malformed headers, invalid UTF-8/unpaired UTF-16 surrogates, excessive recursion (`MaxDepth`), and oversized collections (`Reader.CollectionLimit`).
-- **C# compatibility fixtures** — verified against pinned C# MemoryPack 1.21.4 fixtures (.NET 9) and 1.22.0 bidirectional fixtures (.NET 9 and .NET 10); root fixture tests (such as `go test -count=1 -run '^TestCSharp122$' .`) run without .NET or third-party Go modules, while running the full test suite (`go test ./...`) or `cmd/memorypackgen` requires the module dependencies in `go.mod`.
+- **C# compatibility fixtures** — verified against pinned C# MemoryPack 1.21.4 fixtures (.NET 9) and 1.22.0 bidirectional fixtures (.NET 9 and .NET 10); library fixture tests (such as `go test -count=1 -run '^TestCSharp122$' ./tests`) run without .NET or third-party Go modules, while running the full test suite (`go test ./...`) or `cmd/memorypackgen` requires the module dependencies in `go.mod`.
 
 See the [package documentation](https://pkg.go.dev/github.com/arisu-archive/memorypack-go/v2) for complete API details, buffer ownership, and reader limits.
 
@@ -151,14 +151,14 @@ Data written with pre-v2 layouts requires the old decoder and an explicit re-enc
 
 ## Testing
 
-Root Go fixture tests consume checked-in C# fixtures without requiring `.NET` or third-party Go modules (for example, `go test -count=1 -run '^TestCSharp122$' .` works with `GOPROXY=off` and an empty module cache). Running the full test suite (`go test ./...`, which exercises `cmd/memorypackgen`, `internal/cli`, and codegen rebuild tests) or running `cmd/memorypackgen` for the first time requires the module dependencies in `go.mod` to be cached or fetched:
+Library tests live in `tests/` and consume checked-in C# fixtures under `tests/testdata/` without requiring `.NET` or third-party Go modules (for example, `go test -count=1 -run '^TestCSharp122$' ./tests` works with `GOPROXY=off` and an empty module cache). Run `go test ./tests` for the library suite alone or `go test ./...` for the full suite; running codegen rebuild tests (included in `./tests`), `cmd/memorypackgen`, or `internal/cli` requires the module dependencies in `go.mod` to be cached or fetched:
 
 ```sh
 go build ./...
 go vet -stdmethods=false ./...
 go test -race -count=1 ./...
-go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 30s .
-go test -run '^$' -bench '^BenchmarkCodegen' -benchmem -benchtime 100ms -count 1 .
+go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 30s ./tests
+go test -run '^$' -bench '^BenchmarkCodegen' -benchmem -benchtime 100ms -count 1 ./tests
 ```
 
 To regenerate the checked-in interop model codecs (overwriting `internal/interopmodel/zz_memorypack_gen.go` if out of date):
@@ -188,21 +188,21 @@ With the .NET 9 and .NET 10 SDKs/runtimes installed, verify the legacy C# 1.21.4
   set -eu
 
   # Legacy C# MemoryPack 1.21.4 fixtures (.NET 9, one-way fixture check)
-  dotnet restore testdata/csharp/Fixtures.csproj --locked-mode
-  dotnet run --project testdata/csharp/Fixtures.csproj --no-restore -- --check testdata/compatibility.json
+  dotnet restore tests/testdata/csharp/Fixtures.csproj --locked-mode
+  dotnet run --project tests/testdata/csharp/Fixtures.csproj --no-restore -- --check tests/testdata/compatibility.json
 
   # C# MemoryPack 1.22.0 fixtures (.NET 9 and .NET 10)
-  dotnet restore testdata/csharp122/Fixtures122.csproj --locked-mode
-  dotnet run --project testdata/csharp122/Fixtures122.csproj -f net9.0 --no-restore -- --check testdata/compatibility-1.22.json
-  dotnet run --project testdata/csharp122/Fixtures122.csproj -f net10.0 --no-restore -- --check testdata/compatibility-1.22.json
+  dotnet restore tests/testdata/csharp122/Fixtures122.csproj --locked-mode
+  dotnet run --project tests/testdata/csharp122/Fixtures122.csproj -f net9.0 --no-restore -- --check tests/testdata/compatibility-1.22.json
+  dotnet run --project tests/testdata/csharp122/Fixtures122.csproj -f net10.0 --no-restore -- --check tests/testdata/compatibility-1.22.json
 
   # Reverse Go -> C# 1.22.0 verification (.NET 9 and .NET 10)
   d=$(mktemp -d)
   trap 'rm -f "$d/go.json"; rmdir "$d"' EXIT
-  MEMORYPACK_GO_OUTPUT="$d/go.json" go test -count=1 -run '^TestCSharp122$' .
+  MEMORYPACK_GO_OUTPUT="$d/go.json" go test -count=1 -run '^TestCSharp122$' ./tests
   test -s "$d/go.json"
   for f in net9.0 net10.0; do
-    dotnet run --project testdata/csharp122/Fixtures122.csproj -f "$f" --no-restore -- --verify-go "$d/go.json"
+    dotnet run --project tests/testdata/csharp122/Fixtures122.csproj -f "$f" --no-restore -- --verify-go "$d/go.json"
   done
 )
 ```

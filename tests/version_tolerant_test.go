@@ -1,4 +1,4 @@
-package memorypack_test
+package tests_test
 
 import (
 	"bytes"

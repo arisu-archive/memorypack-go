@@ -133,6 +133,6 @@
 //
 // This package does not implement C# reference tracking, compression, framework
 // integration, or arbitrary unmanaged .NET struct layouts. Compatibility fixtures
-// are verified against pinned C# MemoryPack 1.21.4 (testdata/csharp) and 1.22.0
-// on .NET 9 and .NET 10 (testdata/csharp122).
+// are verified against pinned C# MemoryPack 1.21.4 (tests/testdata/csharp) and 1.22.0
+// on .NET 9 and .NET 10 (tests/testdata/csharp122).
 package memorypack

@@ -399,7 +399,7 @@ $RECYCLE.BIN/
 tmp/
 
 # C# compatibility fixture build output
-testdata/csharp/bin/
-testdata/csharp/obj/
-testdata/csharp122/bin/
-testdata/csharp122/obj/
+tests/testdata/csharp/bin/
+tests/testdata/csharp/obj/
+tests/testdata/csharp122/bin/
+tests/testdata/csharp122/obj/

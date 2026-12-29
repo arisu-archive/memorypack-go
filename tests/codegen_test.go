@@ -1,4 +1,4 @@
-package memorypack_test
+package tests_test
 
 import (
 	"bytes"
@@ -435,11 +435,27 @@ type rebuildWorkspace struct {
 	genPath   string
 }
 
-func TestCodegenRebuildAndErrorRecovery(t *testing.T) {
-	repoDir, err := os.Getwd()
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("get working directory: %v", err)
 	}
+	dir := filepath.Clean(wd)
+	for {
+		if _, statErr := os.Stat(filepath.Join(dir, "go.mod")); statErr == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("go.mod not found above %s", wd)
+		}
+		dir = parent
+	}
+}
+
+func TestCodegenRebuildAndErrorRecovery(t *testing.T) {
+	repoDir := repoRoot(t)
 	modDir := t.TempDir()
 
 	// Pre-build the real memorypackgen binary once for this test so sub-runs
