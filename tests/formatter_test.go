@@ -1,10 +1,11 @@
-package memorypack_test
+package tests_test
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/arisu-archive/memorypack-go/v2"
@@ -155,3 +156,144 @@ func TestByteElementsRespectCustomFormatters(t *testing.T) {
 }
 
 var _ memorypack.Formatter = (*CustomFormat)(nil)
+
+type structEncodeOnly struct {
+	Value int32
+}
+
+func (s structEncodeOnly) MarshalMemoryPack(w *memorypack.Writer) error {
+	w.WriteByte(1)
+	w.WriteInt32(s.Value + 100)
+	return nil
+}
+
+type structDecodeOnly struct {
+	Value int32
+}
+
+func (s *structDecodeOnly) UnmarshalMemoryPack(r *memorypack.Reader) error {
+	count, isNull, err := r.ReadObjectHeader()
+	if err != nil || isNull || count != 1 {
+		return fmt.Errorf("unexpected header: count=%d null=%v err=%w", count, isNull, err)
+	}
+	v, err := r.ReadInt32()
+	if err != nil {
+		return err
+	}
+	s.Value = v + 200
+	return nil
+}
+
+type customWithInvalidTag struct {
+	Bad int32 `memorypack:"not-a-number"`
+}
+
+func (c customWithInvalidTag) MarshalMemoryPack(w *memorypack.Writer) error {
+	w.WriteInt32(c.Bad)
+	return nil
+}
+
+func (c *customWithInvalidTag) UnmarshalMemoryPack(r *memorypack.Reader) error {
+	v, err := r.ReadInt32()
+	if err != nil {
+		return err
+	}
+	c.Bad = v
+	return nil
+}
+
+type generatedWithCustomField struct {
+	Custom CustomFormat
+	Extra  int32
+}
+
+func TestStructOneWayCustomFormatters(t *testing.T) {
+	// One-way Marshaler struct uses custom encode and reflection decode.
+	enc := structEncodeOnly{Value: 5}
+	encBytes, err := memorypack.Serialize(&enc)
+	if err != nil || !bytes.Equal(encBytes, []byte{1, 105, 0, 0, 0}) {
+		t.Fatalf("one-way struct marshal: got %X, err %v", encBytes, err)
+	}
+	var encDecoded structEncodeOnly
+	if err = memorypack.Deserialize(encBytes, &encDecoded); err != nil || encDecoded.Value != 105 {
+		t.Fatalf("one-way struct reflection decode: got %+v, err %v", encDecoded, err)
+	}
+
+	// One-way Unmarshaler struct uses reflection encode and custom decode.
+	dec := structDecodeOnly{Value: 7}
+	decBytes, err := memorypack.Serialize(&dec)
+	if err != nil || !bytes.Equal(decBytes, []byte{1, 7, 0, 0, 0}) {
+		t.Fatalf("one-way struct reflection encode: got %X, err %v", decBytes, err)
+	}
+	var decDecoded structDecodeOnly
+	if err = memorypack.Deserialize(decBytes, &decDecoded); err != nil || decDecoded.Value != 207 {
+		t.Fatalf("one-way struct custom decode: got %+v, err %v", decDecoded, err)
+	}
+
+	// Full custom Formatter struct ignores invalid struct tags on both encode and decode.
+	badTag := customWithInvalidTag{Bad: 19}
+	badTagBytes, err := memorypack.Serialize(&badTag)
+	if err != nil || !bytes.Equal(badTagBytes, []byte{19, 0, 0, 0}) {
+		t.Fatalf("custom struct with invalid tag marshal: got %X, err %v", badTagBytes, err)
+	}
+	var badTagOut customWithInvalidTag
+	if err = memorypack.Deserialize(badTagBytes, &badTagOut); err != nil || badTagOut != badTag {
+		t.Fatalf("custom struct with invalid tag unmarshal: got %+v, err %v", badTagOut, err)
+	}
+}
+
+var (
+	generatedCustomFieldOnce sync.Once
+	errGeneratedCustomField  error
+)
+
+func registerGeneratedCustomField() error {
+	return memorypack.RegisterGenerated[generatedWithCustomField](
+		[]string{"Custom", "Extra"},
+		func(w *memorypack.Writer, v *generatedWithCustomField) error {
+			if writeErr := w.WriteValue(&v.Custom); writeErr != nil {
+				return writeErr
+			}
+			w.WriteInt32(v.Extra)
+			return nil
+		},
+		func(r *memorypack.Reader, v *generatedWithCustomField, count int) error {
+			if count > 0 {
+				if readErr := r.ReadValue(&v.Custom); readErr != nil {
+					return readErr
+				}
+			}
+			if count > 1 {
+				extra, readErr := r.ReadInt32()
+				if readErr != nil {
+					return readErr
+				}
+				v.Extra = extra
+			}
+			return nil
+		},
+	)
+}
+
+func TestGeneratedWithCustomField(t *testing.T) {
+	// Generated struct containing a named CustomFormat field delegates via WriteValue/ReadValue.
+	generatedCustomFieldOnce.Do(func() {
+		errGeneratedCustomField = registerGeneratedCustomField()
+	})
+	if errGeneratedCustomField != nil {
+		t.Fatalf("register generatedWithCustomField: %v", errGeneratedCustomField)
+	}
+	holder := generatedWithCustomField{
+		Custom: CustomFormat{IntValue: 255, StrValue: "x"},
+		Extra:  9,
+	}
+	wantHolder := []byte{2, 255, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 1, 0, 0, 0, 'x', 9, 0, 0, 0}
+	gotHolder, err := memorypack.Serialize(&holder)
+	if err != nil || !bytes.Equal(gotHolder, wantHolder) {
+		t.Fatalf("generated custom field bytes: got %X, want %X, err %v", gotHolder, wantHolder, err)
+	}
+	var decHolder generatedWithCustomField
+	if err = memorypack.Deserialize(wantHolder, &decHolder); err != nil || decHolder != holder {
+		t.Fatalf("generated custom field decode: got %+v, want %+v, err %v", decHolder, holder, err)
+	}
+}

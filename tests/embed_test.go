@@ -1,8 +1,11 @@
-package memorypack_test
+package tests_test
 
 import (
 	"bytes"
+	"fmt"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/arisu-archive/memorypack-go/v2"
@@ -456,5 +459,327 @@ func TestEmbedPreservesMixedImplicitFieldOrdering(t *testing.T) {
 	// VersionTolerant still requires explicit order on untagged Last.
 	if _, err = memorypack.Serialize(&embedMixedVT{cached: 1}); err == nil {
 		t.Fatal("accepted VersionTolerant struct with untagged field")
+	}
+}
+
+type genEmbedBaseOnly struct {
+	ID int32
+}
+
+type genEmbedOuterUnregistered struct {
+	Extra int32
+	genEmbedBaseOnly
+}
+
+type genEmbedBothBase struct {
+	ID int32
+}
+
+type genEmbedBothOuter struct {
+	Extra int32
+	genEmbedBothBase
+}
+
+type GenEmbedTaggedBase struct {
+	ID int32
+}
+
+type genEmbedTaggedOuter struct {
+	GenEmbedTaggedBase `memorypack:"1"`
+	Code               int32 `memorypack:"0"`
+}
+
+type genEmbedUnion interface{ isGenEmbedUnion() }
+
+func (*genEmbedOuterUnregistered) isGenEmbedUnion() {}
+func (*genEmbedBothOuter) isGenEmbedUnion()         {}
+
+var (
+	embedGenSetupOnce      sync.Once
+	errEmbedGenSetup       error
+	embedBaseOnlyWrites    atomic.Int64
+	embedBaseOnlyReads     atomic.Int64
+	embedBothBaseWrites    atomic.Int64
+	embedBothBaseReads     atomic.Int64
+	embedBothOuterWrites   atomic.Int64
+	embedBothOuterReads    atomic.Int64
+	embedTaggedInnerWrites atomic.Int64
+	embedTaggedInnerReads  atomic.Int64
+	embedTaggedOuterWrites atomic.Int64
+	embedTaggedOuterReads  atomic.Int64
+)
+
+func ensureEmbedGeneratedSetup() error {
+	embedGenSetupOnce.Do(func() {
+		if err := memorypack.RegisterUnion[genEmbedUnion](
+			memorypack.UnionMember{Tag: 300, Value: (*genEmbedOuterUnregistered)(nil)},
+			memorypack.UnionMember{Tag: 301, Value: (*genEmbedBothOuter)(nil)},
+		); err != nil {
+			errEmbedGenSetup = fmt.Errorf("register genEmbedUnion: %w", err)
+			return
+		}
+		if err := registerGenEmbedBaseOnly(&embedBaseOnlyWrites, &embedBaseOnlyReads); err != nil {
+			errEmbedGenSetup = fmt.Errorf("register base-only: %w", err)
+			return
+		}
+		if err := registerGenEmbedBothBase(&embedBothBaseWrites, &embedBothBaseReads); err != nil {
+			errEmbedGenSetup = fmt.Errorf("register both-base: %w", err)
+			return
+		}
+		if err := registerGenEmbedBothOuter(&embedBothOuterWrites, &embedBothOuterReads); err != nil {
+			errEmbedGenSetup = fmt.Errorf("register both-outer: %w", err)
+			return
+		}
+		if err := registerGenEmbedTagged(&embedTaggedInnerWrites, &embedTaggedInnerReads, &embedTaggedOuterWrites, &embedTaggedOuterReads); err != nil {
+			errEmbedGenSetup = err
+		}
+	})
+	return errEmbedGenSetup
+}
+
+func TestEmbedGeneratedExactTypeDispatch(t *testing.T) {
+	if err := ensureEmbedGeneratedSetup(); err != nil {
+		t.Fatal(err)
+	}
+
+	wantWire := []byte{0x02, 0x0b, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00}
+	checkBaseOnlyEmbeddedGenerated(t, wantWire)
+	checkBothEmbeddedGenerated(t, wantWire)
+	checkTaggedEmbeddedGenerated(t)
+}
+
+func registerGenEmbedBaseOnly(writes, reads *atomic.Int64) error {
+	return memorypack.RegisterGenerated[genEmbedBaseOnly](
+		[]string{"ID"},
+		func(w *memorypack.Writer, v *genEmbedBaseOnly) error {
+			writes.Add(1)
+			w.WriteInt32(v.ID)
+			return nil
+		},
+		func(r *memorypack.Reader, v *genEmbedBaseOnly, count int) error {
+			reads.Add(1)
+			if count > 0 {
+				id, err := r.ReadInt32()
+				if err != nil {
+					return err
+				}
+				v.ID = id
+			}
+			return nil
+		},
+	)
+}
+
+func checkBaseOnlyEmbeddedGenerated(t *testing.T, wantWire []byte) {
+	t.Helper()
+	baseWritesBefore, baseReadsBefore := embedBaseOnlyWrites.Load(), embedBaseOnlyReads.Load()
+
+	// Only Base is generated; outer embeds Base after Extra and must not lose Extra.
+	outerOnly := genEmbedOuterUnregistered{Extra: 22, genEmbedBaseOnly: genEmbedBaseOnly{ID: 11}}
+	gotOnly, err := memorypack.Serialize(&outerOnly)
+	if err != nil || !bytes.Equal(gotOnly, wantWire) {
+		t.Fatalf("base-only outer bytes: got %X, want %X, err %v", gotOnly, wantWire, err)
+	}
+	var decOnly genEmbedOuterUnregistered
+	if err = memorypack.Deserialize(wantWire, &decOnly); err != nil || decOnly != outerOnly {
+		t.Fatalf("base-only outer decode: got %+v, want %+v, err %v", decOnly, outerOnly, err)
+	}
+	var uOnly genEmbedUnion = &outerOnly
+	wantUOnly := append([]byte{250, 44, 1}, wantWire...)
+	gotUOnly, err := memorypack.Serialize(&uOnly)
+	if err != nil || !bytes.Equal(gotUOnly, wantUOnly) {
+		t.Fatalf("base-only union bytes: got %X, want %X, err %v", gotUOnly, wantUOnly, err)
+	}
+	var decUOnly genEmbedUnion
+	if err = memorypack.Deserialize(wantUOnly, &decUOnly); err != nil {
+		t.Fatalf("base-only union decode: %v", err)
+	}
+	if member, ok := decUOnly.(*genEmbedOuterUnregistered); !ok || *member != outerOnly {
+		t.Fatalf("base-only union member: %#v", decUOnly)
+	}
+	if embedBaseOnlyWrites.Load() != baseWritesBefore || embedBaseOnlyReads.Load() != baseReadsBefore {
+		t.Fatalf("outer dispatch must not invoke Base codec: writes=%d reads=%d",
+			embedBaseOnlyWrites.Load()-baseWritesBefore, embedBaseOnlyReads.Load()-baseReadsBefore)
+	}
+
+	// Direct Base calls must still use Base's generated codec.
+	baseVal := genEmbedBaseOnly{ID: 11}
+	baseBytes, err := memorypack.Serialize(&baseVal)
+	if err != nil || !bytes.Equal(baseBytes, []byte{0x01, 0x0b, 0x00, 0x00, 0x00}) {
+		t.Fatalf("direct base bytes: got %X, err %v", baseBytes, err)
+	}
+	var decBase genEmbedBaseOnly
+	if err = memorypack.Deserialize(baseBytes, &decBase); err != nil || decBase != baseVal {
+		t.Fatalf("direct base decode: got %+v, err %v", decBase, err)
+	}
+	if embedBaseOnlyWrites.Load()-baseWritesBefore != 1 || embedBaseOnlyReads.Load()-baseReadsBefore != 1 {
+		t.Fatalf("direct base did not use Base codec: writes=%d reads=%d",
+			embedBaseOnlyWrites.Load()-baseWritesBefore, embedBaseOnlyReads.Load()-baseReadsBefore)
+	}
+}
+
+func registerGenEmbedBothBase(writes, reads *atomic.Int64) error {
+	return memorypack.RegisterGenerated[genEmbedBothBase](
+		[]string{"ID"},
+		func(w *memorypack.Writer, v *genEmbedBothBase) error {
+			writes.Add(1)
+			w.WriteInt32(v.ID)
+			return nil
+		},
+		func(r *memorypack.Reader, v *genEmbedBothBase, count int) error {
+			reads.Add(1)
+			if count > 0 {
+				id, err := r.ReadInt32()
+				if err != nil {
+					return err
+				}
+				v.ID = id
+			}
+			return nil
+		},
+	)
+}
+
+func registerGenEmbedBothOuter(writes, reads *atomic.Int64) error {
+	return memorypack.RegisterGenerated[genEmbedBothOuter](
+		[]string{"genEmbedBothBase.ID", "Extra"},
+		func(w *memorypack.Writer, v *genEmbedBothOuter) error {
+			writes.Add(1)
+			w.WriteInt32(v.ID)
+			w.WriteInt32(v.Extra)
+			return nil
+		},
+		func(r *memorypack.Reader, v *genEmbedBothOuter, count int) error {
+			reads.Add(1)
+			if count > 0 {
+				id, err := r.ReadInt32()
+				if err != nil {
+					return err
+				}
+				v.ID = id
+			}
+			if count > 1 {
+				extra, err := r.ReadInt32()
+				if err != nil {
+					return err
+				}
+				v.Extra = extra
+			}
+			return nil
+		},
+	)
+}
+
+func checkBothEmbeddedGenerated(t *testing.T, wantWire []byte) {
+	t.Helper()
+	baseWritesBefore, baseReadsBefore := embedBothBaseWrites.Load(), embedBothBaseReads.Load()
+	outerWritesBefore, outerReadsBefore := embedBothOuterWrites.Load(), embedBothOuterReads.Load()
+
+	outerBoth := genEmbedBothOuter{Extra: 22, genEmbedBothBase: genEmbedBothBase{ID: 11}}
+	gotBoth, err := memorypack.Serialize(&outerBoth)
+	if err != nil || !bytes.Equal(gotBoth, wantWire) {
+		t.Fatalf("both-generated outer bytes: got %X, want %X, err %v", gotBoth, wantWire, err)
+	}
+	var decBoth genEmbedBothOuter
+	if err = memorypack.Deserialize(wantWire, &decBoth); err != nil || decBoth != outerBoth {
+		t.Fatalf("both-generated outer decode: got %+v, want %+v, err %v", decBoth, outerBoth, err)
+	}
+	var uBoth genEmbedUnion = &outerBoth
+	wantUBoth := append([]byte{250, 45, 1}, wantWire...)
+	gotUBoth, err := memorypack.Serialize(&uBoth)
+	if err != nil || !bytes.Equal(gotUBoth, wantUBoth) {
+		t.Fatalf("both-generated union bytes: got %X, want %X, err %v", gotUBoth, wantUBoth, err)
+	}
+	var decUBoth genEmbedUnion
+	if err = memorypack.Deserialize(wantUBoth, &decUBoth); err != nil {
+		t.Fatalf("both-generated union decode: %v", err)
+	}
+	if member, ok := decUBoth.(*genEmbedBothOuter); !ok || *member != outerBoth {
+		t.Fatalf("both-generated union member: %#v", decUBoth)
+	}
+	partial := genEmbedBothOuter{Extra: 99, genEmbedBothBase: genEmbedBothBase{ID: 1}}
+	if err = memorypack.Deserialize([]byte{0x01, 0x0b, 0x00, 0x00, 0x00}, &partial); err != nil {
+		t.Fatalf("both-generated partial decode: %v", err)
+	}
+	if partial.ID != 11 || partial.Extra != 99 {
+		t.Fatalf("both-generated partial mismatch: %+v", partial)
+	}
+	if embedBothBaseWrites.Load() != baseWritesBefore || embedBothBaseReads.Load() != baseReadsBefore ||
+		embedBothOuterWrites.Load()-outerWritesBefore != 2 || embedBothOuterReads.Load()-outerReadsBefore != 3 {
+		t.Fatalf("unexpected both counts: base=(%d,%d) outer=(%d,%d)",
+			embedBothBaseWrites.Load()-baseWritesBefore, embedBothBaseReads.Load()-baseReadsBefore,
+			embedBothOuterWrites.Load()-outerWritesBefore, embedBothOuterReads.Load()-outerReadsBefore)
+	}
+}
+
+func registerGenEmbedTagged(innerWrites, innerReads, outerWrites, outerReads *atomic.Int64) error {
+	if err := memorypack.RegisterGenerated[GenEmbedTaggedBase](
+		[]string{"ID"},
+		func(w *memorypack.Writer, v *GenEmbedTaggedBase) error {
+			innerWrites.Add(1)
+			w.WriteInt32(v.ID)
+			return nil
+		},
+		func(r *memorypack.Reader, v *GenEmbedTaggedBase, count int) error {
+			innerReads.Add(1)
+			if count > 0 {
+				id, err := r.ReadInt32()
+				if err != nil {
+					return err
+				}
+				v.ID = id
+			}
+			return nil
+		},
+	); err != nil {
+		return fmt.Errorf("register tagged inner: %w", err)
+	}
+	if err := memorypack.RegisterGenerated[genEmbedTaggedOuter](
+		[]string{"Code", "GenEmbedTaggedBase"},
+		func(w *memorypack.Writer, v *genEmbedTaggedOuter) error {
+			outerWrites.Add(1)
+			w.WriteInt32(v.Code)
+			return w.WriteValue(&v.GenEmbedTaggedBase)
+		},
+		func(r *memorypack.Reader, v *genEmbedTaggedOuter, count int) error {
+			outerReads.Add(1)
+			if count > 0 {
+				code, err := r.ReadInt32()
+				if err != nil {
+					return err
+				}
+				v.Code = code
+			}
+			if count > 1 {
+				return r.ReadValue(&v.GenEmbedTaggedBase)
+			}
+			return nil
+		},
+	); err != nil {
+		return fmt.Errorf("register tagged outer: %w", err)
+	}
+	return nil
+}
+
+func checkTaggedEmbeddedGenerated(t *testing.T) {
+	t.Helper()
+	innerWritesBefore, innerReadsBefore := embedTaggedInnerWrites.Load(), embedTaggedInnerReads.Load()
+	outerWritesBefore, outerReadsBefore := embedTaggedOuterWrites.Load(), embedTaggedOuterReads.Load()
+
+	val := genEmbedTaggedOuter{Code: 11, GenEmbedTaggedBase: GenEmbedTaggedBase{ID: 22}}
+	want := []byte{0x02, 0x0b, 0x00, 0x00, 0x00, 0x01, 0x16, 0x00, 0x00, 0x00}
+	got, err := memorypack.Serialize(&val)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("tagged embedded bytes: got %X, want %X, err %v", got, want, err)
+	}
+	var dec genEmbedTaggedOuter
+	if err = memorypack.Deserialize(want, &dec); err != nil || dec != val {
+		t.Fatalf("tagged embedded decode: got %+v, want %+v, err %v", dec, val, err)
+	}
+	if embedTaggedOuterWrites.Load()-outerWritesBefore != 1 || embedTaggedOuterReads.Load()-outerReadsBefore != 1 ||
+		embedTaggedInnerWrites.Load()-innerWritesBefore != 1 || embedTaggedInnerReads.Load()-innerReadsBefore != 1 {
+		t.Fatalf("tagged embedded codec counts: outer=(%d,%d) inner=(%d,%d)",
+			embedTaggedOuterWrites.Load()-outerWritesBefore, embedTaggedOuterReads.Load()-outerReadsBefore,
+			embedTaggedInnerWrites.Load()-innerWritesBefore, embedTaggedInnerReads.Load()-innerReadsBefore)
 	}
 }

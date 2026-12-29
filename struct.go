@@ -19,14 +19,17 @@ var formatterCache = struct {
 }{data: make(map[reflect.Type]formatterData)}
 
 type formatterData struct {
-	fields           []fieldInfo
-	versionTolerant  bool
-	unmanaged        bool
-	memberCount      int
-	unmanagedSize    int
-	unmanagedAlign   int
-	unmanagedTailPad int
-	err              error
+	fields            []fieldInfo
+	generated         *generatedCodec
+	versionTolerant   bool
+	unmanaged         bool
+	customMarshaler   bool
+	customUnmarshaler bool
+	memberCount       int
+	unmanagedSize     int
+	unmanagedAlign    int
+	unmanagedTailPad  int
+	err               error
 }
 
 type fieldInfo struct {
@@ -47,8 +50,23 @@ type fieldCollector struct {
 	err             error
 }
 
-func serializeStruct(w *Writer, v reflect.Value) error {
+func writeStructValue(w *Writer, v reflect.Value) error {
 	fd := getFormatterData(v.Type())
+	if fd.unmanaged && (fd.customMarshaler || fd.customUnmarshaler) {
+		return fd.err
+	}
+	if fd.customMarshaler {
+		if marshaler, ok := marshalerFor(v); ok {
+			if err := marshaler.MarshalMemoryPack(w); err != nil {
+				return fmt.Errorf("custom serialize %s: %w", v.Type(), err)
+			}
+			return nil
+		}
+	}
+	return serializeStructWithData(w, v, fd)
+}
+
+func serializeStructWithData(w *Writer, v reflect.Value, fd formatterData) error {
 	if fd.err != nil {
 		return fd.err
 	}
@@ -62,6 +80,15 @@ func serializeStruct(w *Writer, v reflect.Value) error {
 	if err := w.WriteObjectHeader(len(fd.fields)); err != nil {
 		return err
 	}
+	if fd.generated != nil {
+		if len(fd.fields) > 0 {
+			if err := w.CheckDepth(); err != nil {
+				return err
+			}
+			w.EndCheckDepth()
+		}
+		return fd.generated.write(w, v)
+	}
 	for _, field := range fd.fields {
 		if err := writeValue(w, v.FieldByIndex(field.index)); err != nil {
 			return fmt.Errorf("%s.%s: %w", v.Type(), field.name, err)
@@ -70,8 +97,23 @@ func serializeStruct(w *Writer, v reflect.Value) error {
 	return nil
 }
 
-func deserializeStruct(r *Reader, v reflect.Value) error {
+func readStructValue(r *Reader, v reflect.Value) error {
 	fd := getFormatterData(v.Type())
+	if fd.unmanaged && (fd.customMarshaler || fd.customUnmarshaler) {
+		return fd.err
+	}
+	if fd.customUnmarshaler {
+		if unmarshaler, ok := unmarshalerFor(v); ok {
+			if err := unmarshaler.UnmarshalMemoryPack(r); err != nil {
+				return fmt.Errorf("custom deserialize %s: %w", v.Type(), err)
+			}
+			return nil
+		}
+	}
+	return deserializeStructWithData(r, v, fd)
+}
+
+func deserializeStructWithData(r *Reader, v reflect.Value, fd formatterData) error {
 	if fd.err != nil {
 		return fd.err
 	}
@@ -91,6 +133,12 @@ func deserializeStruct(r *Reader, v reflect.Value) error {
 	}
 	if count > len(fd.fields) {
 		return fmt.Errorf("field count %d exceeds %s schema with %d fields", count, v.Type(), len(fd.fields))
+	}
+	if fd.generated != nil {
+		if count > 0 && r.depth >= MaxDepth {
+			return fmt.Errorf("deserialization depth exceeded %d", MaxDepth)
+		}
+		return fd.generated.read(r, v, count)
 	}
 	for i, field := range fd.fields {
 		value := v.FieldByIndex(field.index)
@@ -122,16 +170,22 @@ func getFormatterData(t reflect.Type) formatterData {
 }
 
 func createFormatterData(t reflect.Type) formatterData {
+	ptr := reflect.PointerTo(t)
 	fd := formatterData{
-		versionTolerant: reflect.PointerTo(t).Implements(reflect.TypeFor[VersionTolerant]()),
-		unmanaged:       reflect.PointerTo(t).Implements(reflect.TypeFor[Unmanaged]()),
+		versionTolerant:   ptr.Implements(reflect.TypeFor[VersionTolerant]()),
+		unmanaged:         ptr.Implements(reflect.TypeFor[Unmanaged]()),
+		customMarshaler:   ptr.Implements(reflect.TypeFor[Marshaler]()),
+		customUnmarshaler: ptr.Implements(reflect.TypeFor[Unmarshaler]()),
 	}
 	if fd.unmanaged && fd.versionTolerant {
 		fd.err = fmt.Errorf("%s cannot implement both Unmanaged and VersionTolerant", t)
 		return fd
 	}
-	if fd.unmanaged && implementsCustomFormatter(t) {
+	if fd.unmanaged && (fd.customMarshaler || fd.customUnmarshaler) {
 		fd.err = fmt.Errorf("unmanaged struct %s cannot implement Marshaler or Unmarshaler", t)
+		return fd
+	}
+	if fd.customMarshaler && fd.customUnmarshaler {
 		return fd
 	}
 	collector := fieldCollector{
@@ -296,6 +350,9 @@ func writeValue(w *Writer, v reflect.Value) error {
 	if v.Kind() == reflect.Interface {
 		return writeUnion(w, v)
 	}
+	if v.Kind() == reflect.Struct {
+		return writeStructValue(w, v)
+	}
 	if err := checkUnmanagedCustomFormatter(v.Type()); err != nil {
 		return err
 	}
@@ -319,8 +376,6 @@ func writeValue(w *Writer, v reflect.Value) error {
 		}
 		w.WriteString(v.String())
 		return nil
-	case reflect.Struct:
-		return serializeStruct(w, v)
 	case reflect.Pointer:
 		return writePointer(w, v)
 	case reflect.Slice, reflect.Array, reflect.Map:
@@ -400,6 +455,9 @@ func readValue(r *Reader, v reflect.Value) error {
 	if v.Kind() == reflect.Interface {
 		return readUnion(r, v)
 	}
+	if v.Kind() == reflect.Struct {
+		return readStructValue(r, v)
+	}
 	if err := checkUnmanagedCustomFormatter(v.Type()); err != nil {
 		return err
 	}
@@ -419,8 +477,6 @@ func readValue(r *Reader, v reflect.Value) error {
 			v.SetString(value)
 		}
 		return err
-	case reflect.Struct:
-		return deserializeStruct(r, v)
 	case reflect.Pointer:
 		return readPointer(r, v)
 	case reflect.Slice, reflect.Array, reflect.Map:

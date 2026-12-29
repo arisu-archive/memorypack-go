@@ -26,16 +26,49 @@ jobs:
       # Writer.WriteByte intentionally has the package's existing void signature.
       - run: go vet -stdmethods=false ./...
       - run: go test -race -count=1 ./...
+      - name: Verify generated interopmodel codecs are up to date
+        run: |
+          set -eu
+          f=internal/interopmodel/zz_memorypack_gen.go
+          a=$(mktemp)
+          trap 'rm -f "$a"' EXIT
+          cp "$f" "$a"
+          go generate ./internal/interopmodel
+          cmp "$f" "$a"
 
   compatibility:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.mod
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 9.0.x
-      - run: dotnet restore testdata/csharp/Fixtures.csproj --locked-mode
-      - run: dotnet run --project testdata/csharp/Fixtures.csproj --no-restore -- --check testdata/compatibility.json
+          dotnet-version: |
+            9.0.x
+            10.0.x
+      - name: Verify C# MemoryPack 1.21.4 fixtures
+        run: |
+          dotnet restore tests/testdata/csharp/Fixtures.csproj --locked-mode
+          dotnet run --project tests/testdata/csharp/Fixtures.csproj --no-restore -- --check tests/testdata/compatibility.json
+      - name: Verify C# MemoryPack 1.22.0 fixtures (.NET 9 and .NET 10)
+        run: |
+          dotnet restore tests/testdata/csharp122/Fixtures122.csproj --locked-mode
+          dotnet run --project tests/testdata/csharp122/Fixtures122.csproj -f net9.0 --no-restore -- --check tests/testdata/compatibility-1.22.json
+          dotnet run --project tests/testdata/csharp122/Fixtures122.csproj -f net10.0 --no-restore -- --check tests/testdata/compatibility-1.22.json
+      - name: Verify Go-encoded payloads with C# MemoryPack 1.22.0 (.NET 9 and .NET 10)
+        run: |
+          set -eu
+          d=$(mktemp -d)
+          trap 'rm -f "$d/go.json"; rmdir "$d"' EXIT
+          MEMORYPACK_GO_OUTPUT="$d/go.json" go test -count=1 -run '^TestCSharp122$' ./tests
+          test -s "$d/go.json"
+          for f in net9.0 net10.0; do
+            dotnet run --project tests/testdata/csharp122/Fixtures122.csproj -f "$f" --no-restore -- --verify-go "$d/go.json"
+          done
 
   fuzz:
     runs-on: ubuntu-latest
@@ -46,7 +79,7 @@ jobs:
           go-version-file: go.mod
           cache: true
           cache-dependency-path: go.mod
-      - run: go test -run=^$ -fuzz=^FuzzDecode$ -fuzztime=30s .
+      - run: go test -run=^$ -fuzz=^FuzzDecode$ -fuzztime=30s ./tests
 
   lint:
     runs-on: ubuntu-latest

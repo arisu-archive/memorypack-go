@@ -1,4 +1,4 @@
-package memorypack_test
+package tests_test
 
 import (
 	"bytes"
@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/arisu-archive/memorypack-go/v2"
+	"github.com/arisu-archive/memorypack-go/v2/internal/interopmodel"
 )
 
 func TestStringEncodingsAndFraming(t *testing.T) {
@@ -122,7 +123,23 @@ func FuzzDecode(f *testing.F) {
 		f.Fatal(err)
 	}
 	seeds := [][]byte{
-		nil, {255}, {0}, {0, 0}, {1, 0, 0, 0}, {250, 250, 0, 1}, {1, 0x84, 0x80, 0}, {255, 255, 255, 127},
+		nil,
+		{255},
+		{0},
+		{0, 0},
+		{1, 0, 0, 0},
+		{250, 250, 0, 1},
+		{1, 0x84, 0x80, 0},
+		{255, 255, 255, 127},
+		// 16-byte unmanaged value (Guid / Decimal / DateTimeOffset).
+		{0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF},
+		// 32-byte SafeNullable[Guid] with non-zero presence section.
+		{
+			1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+			0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+		},
+		// BaseExtra / Order object headers.
+		{2, 0x0B, 0, 0, 0, 0x16, 0, 0, 0},
 	}
 	for _, seed := range seeds {
 		f.Add(seed)
@@ -138,7 +155,20 @@ func FuzzDecode(f *testing.F) {
 		var union message
 		var version newVersion
 		var nullable memorypack.Nullable[int64]
-		for _, target := range []any{&text, &slice, &array, &mapping, &union, &version, &nullable} {
+		var guid memorypack.Guid
+		var dec memorypack.Decimal
+		var dt memorypack.DateTime
+		var ts memorypack.TimeSpan
+		var net10 memorypack.Net10DateTimeOffset
+		var unity memorypack.UnityDateTimeOffset
+		var safeGuid memorypack.SafeNullable[memorypack.Guid]
+		var safeInt memorypack.SafeNullable[int32]
+		var order interopmodel.Order
+		targets := []any{
+			&text, &slice, &array, &mapping, &union, &version, &nullable,
+			&guid, &dec, &dt, &ts, &net10, &unity, &safeGuid, &safeInt, &order,
+		}
+		for _, target := range targets {
 			r := memorypack.NewReader(data)
 			_ = r.ReadValue(target)
 			if r.Remaining() < 0 || r.Remaining() > len(data) {

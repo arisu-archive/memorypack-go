@@ -57,7 +57,7 @@ test:
 ## test/cover: run all tests and display coverage
 .PHONY: test/cover
 test/cover:
-	go test -v -race -buildvcs -coverprofile=${TMP_DIR}/coverage.out.tmp ./...
+	go test -v -race -buildvcs -coverpkg=./... -coverprofile=${TMP_DIR}/coverage.out.tmp ./...
 	cat ${TMP_DIR}/coverage.out.tmp | grep -Ev "mock_|mocks/|cmd/|.pb.go" > ${TMP_DIR}/coverage.out
 	go tool cover -html=${TMP_DIR}/coverage.out
 
